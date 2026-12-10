@@ -331,8 +331,12 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
   }
 
   // ---- what a ball meets: the first thing along a step of its flight ----
-  const hit = { t: 1, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, kind: '', ref: null };
+  // `exact`: the point and normal are on the thing as drawn (a person's limb, a car's panel, a hydrant), and `bone`, `lp`,
+  // `ln` where on it in its own frame (a person's bone's bind pose, a car's body), for the splat to stay there
+  const hit = { t: 1, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, kind: '', ref: null, exact: false, bone: -1, size: 1,
+    lp: new THREE.Vector3(), ln: new THREE.Vector3() };
   const near = [];
+  let traceId = 0;
   function ground(x, z, y) { return cm.getGroundHeight(x, z, 'person', y); }
   // (x, y, z) inside collider c (buildings, walls, poles, trees' trunks, parked cars...)
   function inside(c, x, y, z) {
@@ -376,11 +380,219 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
     return out.set(sn * s, 0, cs * s);
   }
   const _n = new THREE.Vector3();
+
+  // ---- what the paint really lands on: the bodies as drawn, not the boxes the game pushes things apart with ----
+  // the last exact hit: where (world), its normal (world), and where in the thing's own frame
+  const _xh = { p: new THREE.Vector3(), n: new THREE.Vector3(), lp: new THREE.Vector3(), ln: new THREE.Vector3(), bone: -1, size: 1 };
+  // a drawn mesh (its geometry at matrix m): where the line (a, a + d) first meets it, as a fraction along, or Infinity
+  const _ray = new THREE.Raycaster(), _rayHits = [], _nm = new THREE.Matrix3(), _mi = new THREE.Matrix4(), _im = new THREE.Matrix4();
+  const _probe = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+  _probe.matrixAutoUpdate = false;
+  function meshHit(geo, m, ax, ay, az, dx, dy, dz) {
+    const L = Math.hypot(dx, dy, dz);
+    _xh.bone = -1;
+    if (!geo?.attributes?.position || L < 1e-6) return Infinity;
+    _probe.geometry = geo;
+    _probe.matrixWorld.copy(m);
+    _ray.ray.origin.set(ax, ay, az);
+    _ray.ray.direction.set(dx / L, dy / L, dz / L);
+    _ray.near = 0; _ray.far = L;
+    _rayHits.length = 0;
+    _probe.raycast(_ray, _rayHits);
+    let best = null;
+    for (const h of _rayHits) if (h.face && (!best || h.distance < best.distance)) best = h;
+    if (!best) return Infinity;
+    _xh.p.copy(best.point);
+    _xh.n.copy(best.face.normal).applyMatrix3(_nm.getNormalMatrix(m)).normalize();
+    if (_xh.n.dot(_ray.ray.direction) > 0) _xh.n.negate(); // (the side the ball came from)
+    // and in the mesh's own frame
+    _mi.copy(m).invert();
+    _xh.lp.copy(_xh.p).applyMatrix4(_mi);
+    _xh.ln.copy(_xh.n).transformDirection(_mi);
+    return best.distance / L;
+  }
+
+  // A person, as the crowd's mesh draws them: capsules on their bones, in each bone's bind pose (pedestrians.js BIND:
+  // metres, a 1.75 m person facing +z, +x their left), the trunk's oval (sx: its width over its depth)
+  const BONES = { PELVIS: 0, CHEST: 1, HEAD: 2, UA: [3, 5], FA: [4, 6], THIGH: [7, 11], SHIN: [8, 12], FOOT: [9, 13], TOE: [10, 14] };
+  const shapeCache = new Map();
+  function shapesOf(j) {
+    let out = shapeCache.get(j);
+    if (out) return out;
+    const v = (b) => [j[b].x, j[b].y, j[b].z];
+    out = [
+      { b: BONES.PELVIS, a: [0, 0.86, 0.008], c: [0, 1.04, 0.008], r: 0.1, sx: 1.6, trunk: true },
+      { b: BONES.CHEST, a: [0, 1.08, 0.008], c: [0, 1.35, 0.004], r: 0.1, sx: 1.55, trunk: true },
+      { b: BONES.HEAD, a: [0, 1.44, -0.012], c: [0, 1.53, -0.012], r: 0.055, sx: 1 }, // the neck
+      { b: BONES.HEAD, a: [0, 1.62, 0.005], c: [0, 1.67, 0.005], r: 0.098, sx: 1 } // the head
+    ];
+    for (let k = 0; k < 2; k++) {
+      const ua = v(BONES.UA[k]), fa = v(BONES.FA[k]);
+      const ex = fa[0] - ua[0], ey = fa[1] - ua[1], ez = fa[2] - ua[2], el = Math.hypot(ex, ey, ez) || 1, reach = 0.255 + 0.07;
+      out.push({ b: BONES.UA[k], a: ua, c: fa, r: 0.055, sx: 1 });
+      out.push({ b: BONES.FA[k], a: fa, c: [fa[0] + ex / el * reach, fa[1] + ey / el * reach, fa[2] + ez / el * reach], r: 0.045, sx: 1 });
+      out.push({ b: BONES.THIGH[k], a: v(BONES.THIGH[k]), c: v(BONES.SHIN[k]), r: 0.078, sx: 1 });
+      out.push({ b: BONES.SHIN[k], a: v(BONES.SHIN[k]), c: v(BONES.FOOT[k]), r: 0.056, sx: 1 });
+      out.push({ b: BONES.FOOT[k], a: v(BONES.FOOT[k]), c: v(BONES.TOE[k]), r: 0.045, sx: 1 });
+    }
+    shapeCache.set(j, out);
+    return out;
+  }
+  // the line (o, o + d) against the capsule (A to C, radius r): the fraction along it first touches, or Infinity (from
+  // inside: Infinity), and in _cap where and which way out
+  const _cap = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0 };
+  function capsule(ox, oy, oz, dx, dy, dz, A, C, r) {
+    let best = Infinity;
+    const dd = dx * dx + dy * dy + dz * dz, r2 = r * r;
+    const sphere = (cx, cy, cz) => {
+      const mx = ox - cx, my = oy - cy, mz = oz - cz, b = mx * dx + my * dy + mz * dz, c = mx * mx + my * my + mz * mz - r2;
+      if (c < 0) return;
+      const disc = b * b - dd * c;
+      if (disc < 0) return;
+      const t = (-b - Math.sqrt(disc)) / dd;
+      if (t >= 0 && t <= 1 && t < best) best = t;
+    };
+    sphere(A[0], A[1], A[2]);
+    sphere(C[0], C[1], C[2]);
+    const ux = C[0] - A[0], uy = C[1] - A[1], uz = C[2] - A[2], h = Math.hypot(ux, uy, uz);
+    if (h > 1e-6) {
+      const nx = ux / h, ny = uy / h, nz = uz / h, mx = ox - A[0], my = oy - A[1], mz = oz - A[2];
+      const md = mx * nx + my * ny + mz * nz, dn = dx * nx + dy * ny + dz * nz;
+      const px = mx - md * nx, py = my - md * ny, pz = mz - md * nz, qx = dx - dn * nx, qy = dy - dn * ny, qz = dz - dn * nz;
+      const a = qx * qx + qy * qy + qz * qz, b = px * qx + py * qy + pz * qz, c = px * px + py * py + pz * pz - r2;
+      if (a > 1e-12 && c >= 0) {
+        const disc = b * b - a * c;
+        if (disc >= 0) {
+          const t = (-b - Math.sqrt(disc)) / a, along = md + dn * t;
+          if (t >= 0 && t <= 1 && t < best && along >= 0 && along <= h) best = t;
+        }
+      }
+    }
+    if (best === Infinity) return best;
+    const x = ox + dx * best, y = oy + dy * best, z = oz + dz * best;
+    let s = h > 1e-6 ? ((x - A[0]) * ux + (y - A[1]) * uy + (z - A[2]) * uz) / (h * h) : 0;
+    s = s < 0 ? 0 : s > 1 ? 1 : s;
+    const ex = x - A[0] - ux * s, ey = y - A[1] - uy * s, ez = z - A[2] - uz * s, el = Math.hypot(ex, ey, ez) || 1;
+    _cap.x = x; _cap.y = y; _cap.z = z; _cap.nx = ex / el; _cap.ny = ey / el; _cap.nz = ez / el;
+    return best;
+  }
+  // a person (their rig's pose this frame): where the line (a, a + d) first meets their body, or Infinity
+  const _qb = new THREE.Quaternion(), _ob = new THREE.Vector3(), _db = new THREE.Vector3();
+  function personHit(rig, ax, ay, az, dx, dy, dz) {
+    const pose = rig.pose, girth = rig.girth || 1;
+    if (!pose || !rig.bind) return Infinity;
+    let best = Infinity, bone = -1, sc = 1, ok = false;
+    for (const sh of shapesOf(rig.bind)) {
+      if (sh.b !== bone) {
+        bone = sh.b;
+        const o = bone * 8;
+        _qb.set(pose[o], pose[o + 1], pose[o + 2], pose[o + 3]);
+        ok = _qb.lengthSq() > 0.5;
+        if (!ok) continue;
+        _qb.invert();
+        sc = pose[o + 7] || rig.s || 1;
+        // (into the bone's bind frame: the pose puts a bind point p at q p s + t)
+        _ob.set(ax - pose[o + 4], ay - pose[o + 5], az - pose[o + 6]).applyQuaternion(_qb).divideScalar(sc);
+        _db.set(dx, dy, dz).applyQuaternion(_qb).divideScalar(sc);
+      }
+      if (!ok) continue;
+      const sx = sh.sx, r = sh.trunk ? sh.r * girth : sh.r;
+      const t = capsule(_ob.x / sx, _ob.y, _ob.z, _db.x / sx, _db.y, _db.z, [sh.a[0] / sx, sh.a[1], sh.a[2]], [sh.c[0] / sx, sh.c[1], sh.c[2]], r);
+      if (t < best) {
+        best = t;
+        _xh.bone = bone;
+        _xh.size = r * sc;
+        _xh.lp.set(_cap.x * sx, _cap.y, _cap.z);
+        _xh.ln.set(_cap.nx / sx, _cap.ny, _cap.nz).normalize();
+      }
+    }
+    if (best === Infinity) return best;
+    // back into the world
+    const o = _xh.bone * 8;
+    _qb.set(pose[o], pose[o + 1], pose[o + 2], pose[o + 3]);
+    _xh.n.copy(_xh.ln).applyQuaternion(_qb);
+    _xh.p.set(ax + dx * best, ay + dy * best, az + dz * best);
+    return best;
+  }
+  // a car's or bus's body as drawn (traffic.js paintBody), where its box says the line comes near it
+  const _cm = new THREE.Matrix4();
+  function carBodyHit(v, ax, ay, az, dx, dy, dz) {
+    const geo = traffic.paintBody?.(v, _cm);
+    return geo ? meshHit(geo, _cm, ax, ay, az, dx, dy, dz) : null;
+  }
+  // a parked car as drawn (parked-cars.js: its slot's mesh at its matrix)
+  function parkedHit(car, ax, ay, az, dx, dy, dz) {
+    const mesh = car.slot;
+    if (!mesh?.geometry || !car.mat) return null;
+    _im.multiplyMatrices(mesh.matrixWorld, car.mat);
+    return meshHit(mesh.geometry, _im, ax, ay, az, dx, dy, dz);
+  }
+  // A thing standing on the street (main.js obstacleBox: tree trunks, posts, hydrants, carts, benches...): its round
+  // footprint up to its height, then, where its own meshes are known (`parts`: instanced mesh and index pairs), those
+  const _keep = { p: new THREE.Vector3(), n: new THREE.Vector3() };
+  function itemHit(c, ax, ay, az, dx, dy, dz) {
+    const o = c.item, gy = c.minY + 1, cx = (c.minX + c.maxX) / 2, cz = (c.minZ + c.maxZ) / 2;
+    if (c.maxY < gy) return Infinity; // (knocked flat)
+    const r = o.kind === 'tree' && o.trunk ? Math.min(o.r, o.trunk) : o.r, top = gy + (o.height || 2);
+    // its side
+    let t = Infinity, side = true;
+    const ox = ax - cx, oz = az - cz, a = dx * dx + dz * dz;
+    if (a > 1e-9) {
+      const b = ox * dx + oz * dz, cc = ox * ox + oz * oz - r * r, disc = b * b - a * cc;
+      if (disc >= 0) {
+        let tt = (-b - Math.sqrt(disc)) / a;
+        if (tt < 0 && cc < 0) tt = 0;
+        const y = ay + dy * tt;
+        if (tt >= 0 && tt <= 1 && y >= gy - 0.2 && y <= top) t = tt;
+      }
+    }
+    // its top
+    if (dy < 0) {
+      const tt = (top - ay) / dy;
+      if (tt >= 0 && tt <= 1 && tt < t && Math.hypot(ox + dx * tt, oz + dz * tt) <= r) { t = tt; side = false; }
+    }
+    const parts = c.knock?.parts || o.parts;
+    if (parts?.length) {
+      // the meshes themselves, over the whole step (the footprint is only roughly their shape: a bench's is a circle)
+      if (t === Infinity) {
+        // (does the step come near it at all?)
+        const L2 = a || 1e-9, s = Math.max(0, Math.min(1, -(ox * dx + oz * dz) / L2));
+        if (Math.hypot(ox + dx * s, oz + dz * s) > r + 0.6) return Infinity;
+      }
+      let best = Infinity;
+      const keep = _keep;
+      for (let k = 0; k + 1 < parts.length; k += 2) {
+        const mesh = parts[k], i = parts[k + 1];
+        if (!mesh?.isInstancedMesh || !(i < mesh.instanceMatrix.count)) continue;
+        mesh.getMatrixAt(i, _im);
+        _im.premultiply(mesh.matrixWorld);
+        const tm = meshHit(mesh.geometry, _im, ax, ay, az, dx, dy, dz);
+        if (tm < best) { best = tm; keep.p.copy(_xh.p); keep.n.copy(_xh.n); }
+      }
+      if (best < Infinity) { _xh.p.copy(keep.p); _xh.n.copy(keep.n); return best; }
+      // none of them: missed it, past a bench's end or a lamp's arm
+      if (parts.some((m) => m?.isInstancedMesh)) return Infinity;
+    }
+    if (t === Infinity) return t;
+    _xh.p.set(ax + dx * t, ay + dy * t, az + dz * t);
+    if (side) { const l = Math.hypot(_xh.p.x - cx, _xh.p.z - cz) || 1; _xh.n.set((_xh.p.x - cx) / l, 0, (_xh.p.z - cz) / l); }
+    else _xh.n.set(0, 1, 0);
+    return t;
+  }
+  // the hit as the last exact test left it
+  function takeExact(t, kind, ref) {
+    hit.t = t; hit.kind = kind; hit.ref = ref; hit.exact = true;
+    hit.nx = _xh.n.x; hit.ny = _xh.n.y; hit.nz = _xh.n.z;
+    hit.bone = _xh.bone; hit.size = _xh.size;
+    hit.lp.copy(_xh.lp); hit.ln.copy(_xh.ln);
+  }
+
   // A ray through (ax, ay, az) to (bx, by, bz) (each step of a ball's flight, or the camera's line to aim along): the
   // first thing met, in `hit` (its fraction t along, where, the face's normal, what), or null. `people` false: only the
   // world, for the aim.
   function trace(ax, ay, az, bx, by, bz, people = true) {
-    hit.t = Infinity; hit.kind = ''; hit.ref = null;
+    hit.t = Infinity; hit.kind = ''; hit.ref = null; hit.exact = false; hit.bone = -1;
+    traceId++;
     const dx = bx - ax, dy = by - ay, dz = bz - az, L = Math.hypot(dx, dy, dz);
     if (L < 1e-6) return null;
     const x0 = Math.min(ax, bx) - 0.6, x1 = Math.max(ax, bx) + 0.6, z0 = Math.min(az, bz) - 0.6, z1 = Math.max(az, bz) + 0.6;
@@ -396,19 +608,29 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
       const y = ay + dy * t;
       return y >= y0 && y <= y1 ? t : Infinity;
     };
+    // the step comes within r of (cx, cz) across the ground, somewhere between heights y0 and y1
+    const passes = (cx, cz, r, y0, y1) => {
+      if (Math.max(ay, by) < y0 || Math.min(ay, by) > y1) return false;
+      const ox = ax - cx, oz = az - cz, a = dx * dx + dz * dz;
+      const s = a > 1e-9 ? Math.max(0, Math.min(1, -(ox * dx + oz * dz) / a)) : 0;
+      return Math.hypot(ox + dx * s, oz + dz * s) <= r;
+    };
     if (people) {
       // the walkers (standing, or a body on the ground)
       const peds = traffic.pedestrians?.peds || [];
       for (const p of peds) {
-        if (!p.placed || p.x < x0 || p.x > x1 || p.z < z0 || p.z > z1) continue;
+        if (!p.placed || p.x < x0 - 1 || p.x > x1 + 1 || p.z < z0 - 1 || p.z > z1 + 1) continue;
         const rig = p.rig;
-        let t;
-        if (p.ragdoll && rig.rag) t = cylinder(rig.rag.p[0], rig.rag.p[2], 0.45, rig.rag.p[1] - 0.3, rig.rag.p[1] + 0.3);
+        // near them at all (about where they stand, or lie), then their body itself: limbs, trunk and head
+        let close;
+        if (p.ragdoll && rig.rag) close = passes(rig.rag.p[0], rig.rag.p[2], 1.2, rig.rag.p[1] - 0.6, rig.rag.p[1] + 0.9);
         else {
           const foot = rig.pelvisY - 0.98 * rig.s;
-          t = cylinder(p.x, p.z, 0.3, foot, foot + (p.seat ? 1.35 : 1.82) * rig.s);
+          close = passes(p.x, p.z, 0.9, foot - 0.1, foot + (p.seat ? 1.45 : 1.95) * rig.s);
         }
-        if (t < hit.t) { hit.t = t; hit.kind = 'person'; hit.ref = p; }
+        if (!close) continue;
+        const t = personHit(rig, ax, ay, az, dx, dy, dz);
+        if (t < hit.t) takeExact(t, 'person', p);
       }
       // the cars in traffic, and the riders on bikes and scooters (the rider's hit, not the bike)
       for (const v of traffic.cars || []) {
@@ -418,33 +640,53 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
         if (v.riderRig) {
           if (v.riderOff) continue;
           const t = cylinder(v.x, v.z, 0.42, g + 0.5, g + 1.95);
-          if (t < hit.t) { hit.t = t; hit.kind = 'rider'; hit.ref = v; }
+          if (t < hit.t) { hit.t = t; hit.kind = 'rider'; hit.ref = v; hit.exact = false; }
           continue;
         }
-        const t = carBox(v, g, ax, ay, az, dx, dy, dz);
-        if (t < hit.t) { hit.t = t; hit.kind = 'car'; hit.ref = v; }
+        // its box (a little bigger), then its body as drawn
+        if (!(carBox(v, g, ax, ay, az, dx, dy, dz, 0, 0.3) <= 1)) continue;
+        const te = carBodyHit(v, ax, ay, az, dx, dy, dz);
+        if (te === null) {
+          const t = carBox(v, g, ax, ay, az, dx, dy, dz);
+          if (t < hit.t) { hit.t = t; hit.kind = 'car'; hit.ref = v; hit.exact = false; }
+        } else if (te < hit.t) takeExact(te, 'car', v);
       }
       for (const v of traffic.buses || []) {
         if (!v.edge && !v.placed) continue;
         if (v.x < x0 - 8 || v.x > x1 + 8 || v.z < z0 - 8 || v.z > z1 + 8) continue;
-        const t = carBox(v, groundHeight(v.x, v.z), ax, ay, az, dx, dy, dz, 3.1);
-        if (t < hit.t) { hit.t = t; hit.kind = 'car'; hit.ref = v; }
+        const g = groundHeight(v.x, v.z);
+        if (!(carBox(v, g, ax, ay, az, dx, dy, dz, 3.1, 0.3) <= 1)) continue;
+        const te = carBodyHit(v, ax, ay, az, dx, dy, dz);
+        if (te === null) {
+          const t = carBox(v, g, ax, ay, az, dx, dy, dz, 3.1);
+          if (t < hit.t) { hit.t = t; hit.kind = 'car'; hit.ref = v; hit.exact = false; }
+        } else if (te < hit.t) takeExact(te, 'car', v);
       }
     }
     // the world, stepped along every 0.25 m (in stretches of 10 m, each with what stands near it): the first point
     // inside something or under the ground, found to a centimetre or so between it and the last point clear
     const steps = Math.max(1, Math.ceil(L / 0.25));
-    const tEnd = Math.min(1, hit.t);
     let px = ax, py = ay, pz = az, chunkEnd = -1;
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
-      if (t > tEnd + 1 / steps) break;
       if (i > chunkEnd) {
         chunkEnd = i + 40;
         const tm = Math.min(1, (i + 20) / steps);
         near.length = 0;
-        for (const c of cm.nearColliders(ax + dx * tm, az + dz * tm, 6)) if (!c.knock?.down) near.push(c);
+        for (const c of cm.nearColliders(ax + dx * tm, az + dz * tm, 6)) {
+          if (c.knock?.down) continue;
+          // what stands on the street: met exactly, once a trace (not by its tall square box)
+          if (c.item) {
+            if (c._paintTrace === traceId) continue;
+            c._paintTrace = traceId;
+            const te = itemHit(c, ax, ay, az, dx, dy, dz);
+            if (te < hit.t) takeExact(te, 'world', c);
+            continue;
+          }
+          near.push(c);
+        }
       }
+      if (t > Math.min(1, hit.t) + 1 / steps) break;
       const x = ax + dx * t, y = ay + dy * t, z = az + dz * t;
       let what = null;
       for (const c of near) if (inside(c, x, y, z)) { what = c; break; }
@@ -458,8 +700,14 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
           const inn = what ? inside(what, mx, my, mz) : my < ground(mx, mz, my) || (water != null && my < water);
           if (inn) hi = m; else lo = m;
         }
+        // a parked car: its body as drawn, from the last clear point on (or not there after all: on past it)
+        if (what?.parked) {
+          const te = parkedHit(what.parked, ax, ay, az, dx, dy, dz);
+          if (te === Infinity) { near.splice(near.indexOf(what), 1); i--; continue; }
+          if (te !== null) { if (te < hit.t) takeExact(te, 'parked', what); break; }
+        }
         if (hi < hit.t) {
-          hit.t = hi;
+          hit.t = hi; hit.exact = false;
           if (what) { hit.kind = what.parked ? 'parked' : 'world'; hit.ref = what; faceOf(what, ax + dx * hi, ay + dy * hi, az + dz * hi, ax + dx * lo, ay + dy * lo, az + dz * lo, _n); }
           else { hit.kind = water != null && ay + dy * hi < water + 0.05 && !(ay + dy * hi < ground(ax + dx * hi, az + dz * hi) - 0.05) ? 'water' : 'ground'; hit.ref = null; _n.set(0, 1, 0); }
           hit.nx = _n.x; hit.ny = _n.y; hit.nz = _n.z;
@@ -470,17 +718,18 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
     }
     if (!(hit.t <= 1)) return null;
     hit.x = ax + dx * hit.t; hit.y = ay + dy * hit.t; hit.z = az + dz * hit.t;
-    if (hit.kind === 'person' || hit.kind === 'rider') { const l = Math.hypot(dx, dz) || 1; hit.nx = -dx / l; hit.ny = 0; hit.nz = -dz / l; }
+    if (hit.kind === 'rider') { const l = Math.hypot(dx, dz) || 1; hit.nx = -dx / l; hit.ny = 0; hit.nz = -dz / l; }
     return hit;
   }
   // a car's box (its length and width, about as tall as its kind): where the line first goes in, and through which face
-  function carBox(v, g, ax, ay, az, dx, dy, dz, tall = 0) {
+  // (`pad`: that much bigger all round, and a line starting inside it meets it at once)
+  function carBox(v, g, ax, ay, az, dx, dy, dz, tall = 0, pad = 0) {
     const h = tall || (v.big ? 3.4 : /van|pickup|suv|minivan|truck/.test(v.bodyType || '') ? 1.9 : 1.5);
     const cs = Math.cos(v.yaw), sn = Math.sin(v.yaw);
     // car frame: forward (sn, cs), right (cs, -sn)
     const ox = ax - v.x, oz = az - v.z;
     const lo = [ox * cs - oz * sn, ay - g, ox * sn + oz * cs], ld = [dx * cs - dz * sn, dy, dx * sn + dz * cs];
-    const half = [v.halfWidth || 0.9, h / 2, v.half || 2.2], mid = [0, h / 2 + 0.1, 0];
+    const half = [(v.halfWidth || 0.9) + pad, h / 2 + pad, (v.half || 2.2) + pad], mid = [0, h / 2 + 0.1, 0];
     let t0 = 0, t1 = 1, axis = -1, sign = 0;
     for (let k = 0; k < 3; k++) {
       const o = lo[k] - mid[k], d = ld[k];
@@ -491,7 +740,7 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
       if (tb < t1) t1 = tb;
       if (t0 > t1) return Infinity;
     }
-    if (axis < 0) return Infinity; // (starting inside)
+    if (axis < 0) return pad ? 0 : Infinity; // (starting inside)
     v._paintFace = axis * 2 + (sign > 0 ? 1 : 0);
     return t0;
   }
@@ -534,7 +783,15 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
   }
   function placeSplat(s) {
     const a = s.attach;
-    if (a?.car) {
+    if (a?.body) {
+      // (the body's matrix as drawn now; out of traffic, where it was last)
+      if (traffic.paintBody?.(a.car, _cm)) { _pos.copy(a.lp).applyMatrix4(_cm); _nrm.copy(a.ln).transformDirection(_cm); }
+    } else if (a?.bone != null) {
+      const pose = a.ped.rig.pose, o = a.bone * 8;
+      _qb.set(pose[o], pose[o + 1], pose[o + 2], pose[o + 3]);
+      _pos.copy(a.lp).applyQuaternion(_qb).multiplyScalar(pose[o + 7] || a.ped.rig.s || 1).add(_ob.set(pose[o + 4], pose[o + 5], pose[o + 6]));
+      _nrm.copy(a.ln).applyQuaternion(_qb);
+    } else if (a?.car) {
       const v = a.car, cs = Math.cos(v.yaw), sn = Math.sin(v.yaw), g = groundHeight(v.x, v.z);
       // (local: right lx, up ly, forward lz)
       _pos.set(v.x + a.lx * cs + a.lz * sn, g + a.ly, v.z - a.lx * sn + a.lz * cs);
@@ -553,7 +810,7 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
     }
     // (the quad's +z turned to the face's normal, spun about it)
     _q.setFromUnitVectors(_up, _nrm.normalize()).multiply(_qs.setFromAxisAngle(_up, s.spin));
-    _m.compose(_pos.addScaledVector(_nrm, 0.012), _q, _s.set(s.size, s.size, s.size));
+    _m.compose(_pos.addScaledVector(_nrm, a?.bone != null ? 0.006 : 0.012), _q, _s.set(s.size, s.size, s.size));
     splatMesh.setMatrixAt(s.i, _m);
     splatMesh.instanceMatrix.needsUpdate = true;
     splatData.array[s.i * 2] = s.tile;
@@ -701,11 +958,10 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
     if (h.kind === 'person') {
       const p = h.ref, rig = p.rig;
       // the paint on them (while they're close enough to see it), and down they go
-      if (fromCam < PEOPLE_NEAR) {
-        const cs = Math.cos(rig.yaw), sn = Math.sin(rig.yaw), ox = x - p.x, oz = z - p.z;
-        // (into their own frame: right lx, forward lz)
-        const lx = ox * cs - oz * sn, lz = ox * sn + oz * cs, nlx = h.nx * cs - h.nz * sn, nlz = h.nx * sn + h.nz * cs;
-        addSplat(x, y, z, h.nx, h.ny, h.nz, hex, 0.18 + Math.random() * 0.08, { ped: p, lx: lx * 1.15, lz: lz * 1.15, ly: y - rig.pelvisY, nx: nlx, nz: nlz });
+      // (on the bone it hit, where it hit: it moves with that arm or leg, and goes down with them)
+      if (fromCam < PEOPLE_NEAR && h.exact && h.bone >= 0) {
+        const size = Math.min(0.11 + Math.random() * 0.05, h.size * 2.4 + 0.03);
+        addSplat(x, y, z, h.nx, h.ny, h.nz, hex, size, { ped: p, bone: h.bone, lp: h.lp.clone(), ln: h.ln.clone() });
       }
       traffic.pedestrians?.paintHit?.(p, dx * 3, b.vy / L * 3, dz * 3);
       struck(p, x, z);
@@ -716,10 +972,16 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
       struck(v, x, z);
       log(`[paintball] knocked a ${v.bodyType} rider off`);
     } else if (h.kind === 'car') {
-      const v = h.ref, g = groundHeight(v.x, v.z), cs = Math.cos(v.yaw), sn = Math.sin(v.yaw), ox = x - v.x, oz = z - v.z;
-      carNormal(v, _hn);
-      addSplat(x, y, z, _hn.x, _hn.y, _hn.z, hex, 0.26 + Math.random() * 0.12,
-        { car: v, lx: ox * cs - oz * sn, lz: ox * sn + oz * cs, ly: y - g, nx: _hn.x * cs - _hn.z * sn, ny: _hn.y, nz: _hn.x * sn + _hn.z * cs });
+      const v = h.ref;
+      if (h.exact) {
+        // (on the panel it hit, in the body's own frame: traffic.js paintBody)
+        addSplat(x, y, z, h.nx, h.ny, h.nz, hex, 0.24 + Math.random() * 0.1, { car: v, body: true, lp: h.lp.clone(), ln: h.ln.clone() });
+      } else {
+        const g = groundHeight(v.x, v.z), cs = Math.cos(v.yaw), sn = Math.sin(v.yaw), ox = x - v.x, oz = z - v.z;
+        carNormal(v, _hn);
+        addSplat(x, y, z, _hn.x, _hn.y, _hn.z, hex, 0.26 + Math.random() * 0.12,
+          { car: v, lx: ox * cs - oz * sn, lz: ox * sn + oz * cs, ly: y - g, nx: _hn.x * cs - _hn.z * sn, ny: _hn.y, nz: _hn.x * sn + _hn.z * cs });
+      }
       // the driver honks, and now and then brakes a moment (not a bus)
       if (!v.bus && !(v.paintHonk > S.clock)) {
         v.paintHonk = S.clock + 1.2;
@@ -728,7 +990,10 @@ function createPaintball({ scene, cm, cameraSystem, traffic, audio, canvas, isMa
         if (Math.random() < 0.3) v.speed *= 0.4;
       }
     } else {
-      addSplat(x, y, z, h.nx, h.ny, h.nz, hex, 0.3 + Math.random() * 0.15);
+      // (no wider than a thin thing it's on: a post, a hydrant, a trunk)
+      const it = h.kind === 'world' ? h.ref?.item : null;
+      const most = it ? Math.max(0.12, 2 * (it.kind === 'tree' && it.trunk ? Math.min(it.r, it.trunk) : it.r) + 0.06) : Infinity;
+      addSplat(x, y, z, h.nx, h.ny, h.nz, hex, Math.min(most, (h.kind === 'parked' ? 0.24 : 0.3) + Math.random() * 0.15));
     }
     // the walkers near any hit scatter
     if (S.clock - (S.scatterHitAt || -Infinity) > 0.3) { S.scatterHitAt = S.clock; traffic.pedestrians?.scatter?.(x, z, 15, pl.x, pl.z); }

@@ -61,6 +61,7 @@ Left for later passes, not this build:
 - **Colour:** each shot picks a random colour from a bright palette (Michigan maize #FFCB05, blue, hot pink, lime, orange, purple, cyan). The ball and its splat share that colour.
 - **Fading on every device:** a splat stays at full colour for **20 s**, then fades out over **4 s** and is removed. There is also a cap for performance: about 200 on desktop and 60 on phone or Xbox. Past the cap, the oldest splat fades out early.
 - **On moving things:** a splat on a person or a car is parented to it and moves with it, then fades on the same timer. If a person is drawn by the crowd instancing, attach the splat to their rig while they're within close range. A splat on a far, instanced person can simply be dropped.
+- **On the surface, not the hitbox:** a splat sits on what's drawn: a person's limb, trunk or head (attached to that bone), a car's actual body panel, a post's or hydrant's side. A ball that only clips a hitbox flies on.
 - **Drawing:** one instanced mesh for all splats, with depth offset (polygonOffset) so the splats don't flicker on walls or the road.
 - Each hit also gives a small burst of 6-10 paint droplets that fall and vanish in about 0.4 s.
 

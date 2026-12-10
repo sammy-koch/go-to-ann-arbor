@@ -4713,6 +4713,20 @@ function createTrafficSystem(scene, sidewalks, obstacles, signalIntersections, c
     offence: (kind, detail = null) => offence(kind, detail, 0, null, kind === 'fixture' || kind === 'paintball' ? 0 : 2),
     // Lamp: the walkers (pedestrian-system.js), for the paintball marker's hits and the scatter after them (paintball.js)
     pedestrians: pedestrianSystem,
+    // Lamp: the body a paintball meets on a car or bus in traffic (paintball.js): the geometry it's drawn with (near
+    // LOD, without wheels) and, in `out`, the matrix it's drawn at now; null for one with no such body (a semi's rig)
+    paintBody(v, out) {
+      const bus = buses.includes(v);
+      const geo = bus ? busBodyGeo : bodies[v.bodyType]?.near?.geometry;
+      if (!geo) return null;
+      const gy = v._gy ?? groundHeight(v.x, v.z);
+      dummy.position.set(v.x, gy, v.z);
+      dummy.rotation.set((v.pitch || 0) - (v._tp || 0), v.yaw + (v.yawOffset || 0), (v.roll || 0) - (v._tr || 0), 'YXZ');
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      out.copy(dummy.matrix);
+      return geo;
+    },
     // Lamp: a rider in traffic hit by a paintball going (dx, dz) (a unit direction): off the bike the way a crash throws
     // them, gently, and back on through the usual remount
     paintRider(v, dx, dz) {

@@ -687,7 +687,8 @@ async function initApp() {
   const obstacleBox = (o) => {
     const g = groundHeight(o.x, o.z);
     const knock = o.kind && !o.fixed && (o.pose || o.parts?.length) ? { ...o, g, down: false } : null;
-    return { minX: o.x - o.r, maxX: o.x + o.r, minZ: o.z - o.r, maxZ: o.z + o.r, minY: g - 1, maxY: g + 6, thin: true, knock };
+    // (`item`: the thing itself, its round footprint and height, for where a paintball lands on it: paintball.js)
+    return { minX: o.x - o.r, maxX: o.x + o.r, minZ: o.z - o.r, maxZ: o.z + o.r, minY: g - 1, maxY: g + 6, thin: true, knock, item: o };
   };
   // (and the houses' curbside mailboxes, each on its post: houses.js)
   const knockBoxOf = new Map();
