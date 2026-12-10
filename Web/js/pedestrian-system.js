@@ -310,6 +310,7 @@ function createPedestrianSystem(network, { player, player2 = null, nearEdges, ne
     const casual = campus ? 0.75 : nearCampus || home || p.trail ? 0.6 : 0.1;
     p.rig.setStyle((Math.random() < mb ? PERSON_STYLE.MAIZE_BLUE : 0) + (Math.random() < casual ? PERSON_STYLE.CASUAL : 0));
     p.speed = p.baseSpeed;
+    p.hurryUntil = 0;
     const h = LIFE.hour;
     const b2b = p.trail && p.route?.b2b;
     if (p.trail && !p.seat && Math.random() < ((h >= 6 && h < 9) || (h >= 16 && h < 19.5) ? (b2b ? 0.5 : 0.35) : b2b ? 0.25 : 0.15)) p.speed = 2.6 + Math.random() * 0.8;
@@ -1449,6 +1450,52 @@ function createPedestrianSystem(network, { player, player2 = null, nearEdges, ne
     return hit;
   }
 
+  // Lamp: hit by a paintball (paintball.js) going (vx, vy, vz), about 3 m/s: they topple over the way it was going rather
+  // than being flung, and once up again (renderRagdoll) they say something about it and hurry on their way a while.
+  // Another ball into someone already down just nudges them.
+  let onPaintUp = null;
+  function paintHit(p, vx, vy, vz) {
+    if (!p.placed) return false;
+    p.hitAt = clock;
+    p.painted = true;
+    if (p.seat) releaseSeat(p);
+    if (p.ragdoll && p.rig.rag) { p.rig.kickRagdoll(vx * 0.3, 0.3, vz * 0.3); return true; }
+    if (p.conversation) endConversation(p.conversation);
+    const side = Math.random() < 0.5 ? 1 : -1;
+    // (the trunk and head pitched over the way it went, `tip`, the feet left where they stood: a topple)
+    p.rig.startRagdoll(vx * 0.5, 0.5 + Math.max(0, vy) * 0.3, vz * 0.5, side * 1.2, 3.2);
+    p.ragdoll = true;
+    p.shout = -1;
+    onHit?.(p.x, p.z, 3);
+    return true;
+  }
+  // a hurried few seconds at `k` times their pace, then back to it (walk reads p.speed; hurry kept in update)
+  function hurry(p, k, secs) {
+    if (!(p.hurryUntil > clock)) p.calmSpeed = p.speed;
+    p.speed = Math.max(p.speed, p.calmSpeed * k);
+    p.hurryUntil = Math.max(p.hurryUntil || 0, clock + secs);
+  }
+  // Paint flying about at (x, z): the walkers within r turn away from (fromX, fromZ) along their way, if their way
+  // lets them (as react's running from a car), and go at twice their pace for about eight seconds
+  function scatter(x, z, r, fromX, fromZ) {
+    const r2 = r * r;
+    for (const p of peds) {
+      if (!p.placed || p.ragdoll || p.seat || p.node) continue;
+      const dx = p.x - x, dz = p.z - z;
+      if (dx * dx + dz * dz > r2) continue;
+      const away = ((p.x - fromX) * p.ux + (p.z - fromZ) * p.uz) >= 0 ? 1 : -1;
+      if (away !== p.dir && (p.route?.edge || p.route?.chain)) {
+        if (p.conversation) endConversation(p.conversation);
+        if (!p.resumeDir) p.resumeDir = p.dir;
+        turnPed(p, away);
+      } else if (p.conversation) endConversation(p.conversation);
+      p.pause = 0;
+      p.restTime = Math.max(p.restTime, clock + 8);
+      p.socialTime = Math.max(p.socialTime, clock + 8);
+      hurry(p, 2, 8);
+    }
+  }
+
   // The ground under a limp body: the sidewalk near the person's walking line, and beyond it whatever's there, the
   // raised block (storefronts' sidewalk, a front lawn: as controllers.js isPointOnSidewalk, parks at the ground's
   // level) or the road
@@ -1490,7 +1537,10 @@ function createPedestrianSystem(network, { player, player2 = null, nearEdges, ne
         p.pause = 1;
         p.avoidUntil = clock + PEDESTRIAN_DIVE_DURATION;
         p.restTime = Math.max(p.restTime, clock + 10);
+        // (up from a paintball: a word about it, then on their way at a faster pace for about ten seconds)
+        if (p.painted) { p.painted = false; hurry(p, 1.6, 10); onPaintUp?.(p); }
       } else if (!draw && (rig.rag.time > 4 || !near)) {
+        p.painted = false;
         p.ragdoll = false;
         rig.ragdolling = false;
         rig.rag.done = false;
@@ -1682,6 +1732,8 @@ function createPedestrianSystem(network, { player, player2 = null, nearEdges, ne
     }
     for (let i = 0; i < NUM_PEDS; i++) {
       const p = peds[i];
+      // (a hurry after paint flew is over: back to their own pace)
+      if (p.hurryUntil && clock > p.hurryUntil) { p.hurryUntil = 0; p.speed = p.calmSpeed ?? p.baseSpeed; }
       if (!p.placed) continue;
       if (pedRange) strike(p, player);
       if (strikes2) strike(p, player2);
@@ -1792,7 +1844,8 @@ function createPedestrianSystem(network, { player, player2 = null, nearEdges, ne
 
   function setRailCrossings(list) { rails = list || []; }
 
-  return { peds, meshes: [...pedCrowd.meshes, umbrellas.mesh, ...(dogs ? dogs.meshes : [])], update, setBusy, stats, setRailCrossings, setHitListener(fn) { onHit = fn; }, knockBy, onRiderHit: (x, z, speed) => onHit?.(x, z, speed) };
+  return { peds, meshes: [...pedCrowd.meshes, umbrellas.mesh, ...(dogs ? dogs.meshes : [])], update, setBusy, stats, setRailCrossings, setHitListener(fn) { onHit = fn; }, knockBy, paintHit, scatter,
+    setPaintUpListener(fn) { onPaintUp = fn; }, onRiderHit: (x, z, speed) => onHit?.(x, z, speed) };
 }
 
 export { createPedestrianSystem, setSitSpots };

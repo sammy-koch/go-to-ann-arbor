@@ -4708,7 +4708,19 @@ function createTrafficSystem(scene, sidewalks, obstacles, signalIntersections, c
     },
     // the clock traffic goes by, for the frame's to go on from when the game's code runs again (main.js)
     get clock() { return clock; },
-    offence: (kind, detail = null) => offence(kind, detail, 0, null, kind === 'fixture' ? 0 : 2),
+    // (each fixture knocked down, and each person hit with a paintball, counts by itself: paintball.js keeps one person's
+    // quick burst to one hit)
+    offence: (kind, detail = null) => offence(kind, detail, 0, null, kind === 'fixture' || kind === 'paintball' ? 0 : 2),
+    // Lamp: the walkers (pedestrian-system.js), for the paintball marker's hits and the scatter after them (paintball.js)
+    pedestrians: pedestrianSystem,
+    // Lamp: a rider in traffic hit by a paintball going (dx, dz) (a unit direction): off the bike the way a crash throws
+    // them, gently, and back on through the usual remount
+    paintRider(v, dx, dz) {
+      if (!v.riderRig || v.riderOff) return false;
+      const sp = v.speed * 0.6;
+      throwRider(v, dx * 3 + Math.sin(v.yaw) * sp, dz * 3 + Math.cos(v.yaw) * sp, { x: v.x - dx * 0.4, z: v.z - dz * 0.4, nx: -dx, nz: -dz }, 4);
+      return true;
+    },
     crowdStats: pedestrianSystem.stats,
     setPedestrianHitListener: (fn) => pedestrianSystem.setHitListener((x, z, speed, who = 0, ...rest) => {
       if (!who && player.mode === 'car' && speed > 3) offence('pedestrian');
