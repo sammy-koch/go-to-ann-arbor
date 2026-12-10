@@ -4012,15 +4012,28 @@ class ThirdPersonControllerManager {
     }
     // in water over their head they swim: slower, turning slower, held at the surface; out where it's shallow again
     const swimming = !!p.swimming;
-    const maxSpeed = swimming ? 2.6 : 8.2;
+    // Lamp: the paintball marker (paintball.js sets `aim`): aiming, they face where it points and walk only, A and D
+    // stepping sideways instead of turning; a shot from the hip turns them to face it first (`turnTo`, about 0.1 s)
+    const aim = !swimming && p.aim ? p.aim : null;
+    const aiming = !!aim?.active;
+    const maxSpeed = swimming ? 2.6 : aiming ? 2.2 : 8.2;
     const turnRate = swimming ? 1.7 : 2.6;
 
     let targetSpeed = 0;
     if (this.keys.forward) targetSpeed = maxSpeed * this.keys.forward;
     else if (this.keys.backward) targetSpeed = -maxSpeed * 0.65 * this.keys.backward;
 
-    if (this.keys.left) p.heading += turnRate * dt * this.keys.left;
-    if (this.keys.right) p.heading -= turnRate * dt * this.keys.right;
+    let strafe = 0;
+    const faceTo = aiming ? aim.yaw : aim?.turnTo;
+    if (faceTo != null) {
+      const d = Math.atan2(Math.sin(faceTo - p.heading), Math.cos(faceTo - p.heading));
+      p.heading += d * Math.min(1, dt * (aiming ? 22 : 28));
+    }
+    if (aiming) strafe = ((this.keys.right || 0) - (this.keys.left || 0)) * 2.0;
+    else if (aim?.turnTo == null) {
+      if (this.keys.left) p.heading += turnRate * dt * this.keys.left;
+      if (this.keys.right) p.heading -= turnRate * dt * this.keys.right;
+    }
 
     const accelerating = Math.abs(targetSpeed) > Math.abs(p.speed) && p.speed * targetSpeed >= 0;
     const acceleration = accelerating ? 5.5 * Math.abs(targetSpeed) / maxSpeed : 12;
@@ -4034,8 +4047,9 @@ class ThirdPersonControllerManager {
     p.prevZ = prevZ;
     const sinH = Math.sin(p.heading);
     const cosH = Math.cos(p.heading);
-    const nextX = prevX + sinH * p.speed * dt;
-    const nextZ = prevZ + cosH * p.speed * dt;
+    // (stepping sideways while aiming: to the right is (-cos, sin) of the heading)
+    const nextX = prevX + sinH * p.speed * dt - cosH * strafe * dt;
+    const nextZ = prevZ + cosH * p.speed * dt + sinH * strafe * dt;
     p.position.x = nextX;
     p.position.z = nextZ;
     this.resolveHorizontalCollision(p.position, 0.48, null, p);

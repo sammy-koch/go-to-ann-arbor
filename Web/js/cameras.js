@@ -86,6 +86,9 @@ class CameraSystem {
     this.smoothedSpeed = 0;
     this._desiredPos = new THREE.Vector3();
     this._desiredLook = new THREE.Vector3();
+    this._aimPos = new THREE.Vector3();
+    this.aim = null; // Lamp: the paintball marker's aim (paintball.js)
+    this.aimLock = false;
 
     this.bindPointerControls();
   }
@@ -101,7 +104,8 @@ class CameraSystem {
       if (pointers.size && (e.pointerType !== 'touch' || pointers.values().next().value.type !== 'touch')) return;
       e.preventDefault();
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
-      canvas.setPointerCapture(e.pointerId);
+      // (not while the pointer's locked, aiming the paintball marker: it can't be captured then, and needn't be)
+      if (!document.pointerLockElement) canvas.setPointerCapture(e.pointerId);
       this.isDragging = true;
       this.userOrbitTimer = 4.0;
     });
@@ -122,6 +126,8 @@ class CameraSystem {
         if (previousDistance > 1 && distance > 1) {
           this.zoomMultiplier = Math.max(0.45, Math.min(2.4, this.zoomMultiplier * previousDistance / distance));
         }
+      } else if (this.aimLock) {
+        // (aiming the paintball marker, paintball.js: a drag aims it, it doesn't orbit)
       } else {
         this.orbitYawOffset -= dx * 0.0065;
         this.orbitPitchOffset = Math.max(-0.32, Math.min(0.68, this.orbitPitchOffset + dy * 0.005));
@@ -831,6 +837,18 @@ class CameraSystem {
       }
     }
 
+    // Lamp: aiming the paintball marker (paintball.js sets `aim`: blend 0..1, yaw, pitch): over the right shoulder, about
+    // 2.3 m behind and 0.75 m to the side, a little over eye height, looking where the marker points
+    const aim = this.aim, aimB = aim && entity.type === 'person' && (this.activePresetId === 'chase' || this.activePresetId === 'action') ? aim.blend : 0;
+    if (aimB > 0.001) {
+      const sy = Math.sin(aim.yaw), cy = Math.cos(aim.yaw), sp = Math.sin(aim.pitch), cp = Math.cos(aim.pitch);
+      const fx = sy * cp, fy = sp, fz = cy * cp, rx = -cy, rz = sy;
+      const ex = entity.position.x, ey = entity.position.y + 1.6, ez = entity.position.z;
+      const ax = ex - fx * 2.3 + rx * 0.75, ay = ey - fy * 2.3 + 0.15, az = ez - fz * 2.3 + rz * 0.75;
+      desiredPos.lerp(this._aimPos.set(ax, Math.max(ay, floorUnder(ax, az, entity.position.y) + 0.4), az), aimB);
+      desiredLook.lerp(this._aimPos.set(ax + fx * 30, ay + fy * 30, az + fz * 30), aimB);
+    }
+
     // Lamp: the street-level views stand on the ground where they are (terrain.js)
     if (STREET_VIEWS.has(this.activePresetId)) {
       const ground = groundHeight(desiredPos.x, desiredPos.z);
@@ -857,7 +875,8 @@ class CameraSystem {
         this.followLookOffset.subVectors(this.currentLookAt, entity.position);
       }
       // (looking back or ahead again: there at once)
-      const k = this._snap ? 1 : 1 - Math.exp(-dt * 8.5);
+      // (aiming, closer to at once: the crosshair is where the ball goes)
+      const k = this._snap ? 1 : 1 - Math.exp(-dt * (8.5 + 22 * aimB));
       this._snap = false;
       this.followBaseY += (entity.position.y - this.followBaseY) * k;
       // falling out of the helicopter (free or under the canopy): the height is kept with the player, not eased, or a
@@ -923,7 +942,9 @@ class CameraSystem {
     const riding = entity.type === 'car' || entity.type === 'cyclist';
     // (and a few degrees more with the nitrous open, as it eases open and shut: none for reduced motion)
     const nos = follow && riding && !reducedMotion?.matches ? entity.nos?.on || 0 : 0;
-    const extra = follow && riding ? SPEED_FOV * clamp01((this.smoothedSpeed - 8) / 22) + NOS_FOV * nos : 0;
+    // (aiming the paintball marker on foot: about 8° narrower)
+    const aimNarrow = entity.type === 'person' && follow ? (this.aim?.blend || 0) * 8 : 0;
+    const extra = (follow && riding ? SPEED_FOV * clamp01((this.smoothedSpeed - 8) / 22) + NOS_FOV * nos : 0) - aimNarrow;
     if (Math.abs(extra - (this.fovExtra || 0)) > 0.05 || (extra === 0 && this.fovExtra)) {
       this.fovExtra = extra;
       this.projectFov();

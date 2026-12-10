@@ -50,6 +50,7 @@ import { createSecondPlayer, createSplitView } from './split-screen.js';
 import { CameraSystem, CAMERA_PRESETS } from './cameras.js';
 import { LightingSystem, sunTimes } from './lighting.js';
 import { createKnockdowns } from './knockdowns.js';
+import { createPaintball } from './paintball.js';
 import { createHydrantSpray } from './hydrant-spray.js';
 import { createWaterSplash } from './water-splash.js';
 import { createSkidEffects } from './skid-effects.js';
@@ -1271,6 +1272,11 @@ async function initApp() {
   }
   soundButton?.addEventListener('click', () => audioSystem.setEnabled(!audioSystem.enabled));
   updateSoundButton();
+  // Lamp: the paintball marker on foot (paintball.js): Tab, Q to aim, a click to fire, Z to reload (made again, its
+  // listeners let go of, when the game's code runs again)
+  globalThis.__paintball?.dispose?.();
+  const paintball = globalThis.__paintball = createPaintball({ scene, cm: controllerManager, cameraSystem, traffic: trafficSystem, audio: audioSystem,
+    canvas: renderer.domElement, isMapOpen: () => mapSystem.isFullMapOpen, log, onHintsChange: () => renderControlHints(controllerManager.activeMode) });
   // storms, the live wind, fireflies and the sounds of outdoors (outdoors.js)
   const outdoors = createOutdoors({ scene, lightingSystem, audioSystem, controllerManager, hydrantSpray });
 
@@ -1627,7 +1633,11 @@ async function initApp() {
   const orbit = { keys: ['Drag'], pad: [STICK.RIGHT], does: 'Orbit' };
   const controlHints = {
     person: [{ keys: ['KeyW', 'KeyS'], does: 'Walk' }, { keys: ['KeyA', 'KeyD'], does: 'Turn' },
-      { pad: [STICK.LEFT], does: 'Walk' }, { keys: ['Space'], pad: [BUTTON.A], does: 'Jump' }, orbit, { keys: ['KeyR'], pad: [BUTTON.RIGHT], does: 'Music' }],
+      { pad: [STICK.LEFT], does: 'Walk' }, { keys: ['Space'], pad: [BUTTON.A], does: 'Jump' }, orbit, { keys: ['KeyR'], pad: [BUTTON.RIGHT], does: 'Music' },
+      { keys: ['Tab'], does: 'Paintball', paintball: true }],
+    // Lamp: the paintball marker in hand (paintball.js)
+    paintball: [{ keys: ['KeyW', 'KeyS'], does: 'Walk' }, { keys: ['KeyA', 'KeyD'], does: 'Turn · Strafe' }, { keys: ['KeyQ'], does: 'Aim' },
+      { keys: ['Click'], does: 'Shoot' }, { keys: ['KeyZ'], does: 'Reload' }, { keys: ['Tab'], does: 'Holster' }],
     car: [{ keys: ['KeyW', 'KeyS'], pad: [TRIGGER.RT, TRIGGER.LT], does: 'Drive' },
       { keys: ['KeyA', 'KeyD'], pad: [STICK.LEFT], does: 'Steer' }, { keys: ['Space'], pad: [BUTTON.A], does: 'Handbrake' },
       { keys: ['KeyG'], pad: [BUTTON.UP], does: 'Launch boat', boat: true },
@@ -1655,7 +1665,8 @@ async function initApp() {
     { keys: ['KeyX'], pad: [BUTTON.LSTICK], does: 'Look back' }];
   // Getting in and out, in every mode
   for (const [mode, hints] of Object.entries(controlHints)) {
-    hints.push({ keys: ['KeyF'], pad: [BUTTON.X], does: mode === 'person' ? '' : 'Get out', getOut: mode !== 'person', getIn: mode === 'person' });
+    const foot = mode === 'person' || mode === 'paintball';
+    hints.push({ keys: ['KeyF'], pad: [BUTTON.X], does: foot ? '' : 'Get out', getOut: !foot, getIn: foot });
     // View: into the toolbar (gamepad-controls.js)
     hints.push({ pad: [BUTTON.VIEW], does: 'Toolbar' });
   }
@@ -1772,8 +1783,9 @@ async function initApp() {
     if (mode === 'person' && golf.active) mode = 'golf';
     if (mode === 'person' && fishing.active) mode = 'fishing';
     if (mode === 'person' && controllerManager.entities.person.swing) mode = 'swing';
+    if (mode === 'person' && paintball?.drawn) mode = 'paintball';
     const pad = on.kind === 'controller';
-    const items = (controlHints[mode] || []).filter((hint) => (pad ? hint.pad : hint.keys) && !(hint.getIn && !getInWords) && !(hint.siren && !sirenCan()) && !(hint.boat && !towWords)).map((hint) => {
+    const items = (controlHints[mode] || []).filter((hint) => (pad ? hint.pad : hint.keys) && !(hint.getIn && !getInWords) && !(hint.siren && !sirenCan()) && !(hint.boat && !towWords) && !(hint.paintball && !paintball?.enabled)).map((hint) => {
       const item = document.createElement('span');
       item.className = 'hint';
       for (const what of pad ? hint.pad : hint.keys) {
@@ -1933,6 +1945,8 @@ async function initApp() {
     selectMode('car');
     // (and the police with it: no stars, no pursuit, no helicopter overhead, traffic.js resetPolice)
     trafficSystem.resetPolice?.();
+    // (the paintball marker slung again, its hopper full, every splat gone)
+    paintball.reset();
     parkedCars.history.length = 0;
     // the parked cars taken and left in this play put back as they were (parked-cars.js), their boxes with them
     // (onColliders above)
@@ -3514,7 +3528,9 @@ async function initApp() {
       swingFoci[1] = split.drawn ? split.second?.cm.entities.person.position : null;
       controllerManager.swings.update(dt, swingFoci, swingCreak);
     }
+    paintball.beforeControllers(dt);
     controllerManager.update(dt, elapsed, cameraSystem.initialized ? cameraSystem.currentPos : null);
+    paintball.afterControllers(dt);
     {
       const cm = controllerManager, look = cm.carLook;
       const mode = cm.activeMode, inCar = mode === 'car' && !cm.entities.car.bike;
@@ -3562,6 +3578,7 @@ async function initApp() {
       waterSplash.update(dt, cameraSystem.camera);
     }
     cameraSystem.update(dt, elapsed);
+    paintball.update(dt);
     {
       // a second controller: offered split screen once, and View on either controller turns it on and off
       const two = Boolean(f.pads[1]?.connected);
@@ -3885,9 +3902,22 @@ async function initApp() {
       if (document.body.dataset.mode !== dialMode) document.body.dataset.mode = dialMode;
       const mphExact = (dialMode === 'kayak' ? ent.groundSpeed || 0 : Math.abs(ent.speed)) * 2.237;
       const mph = Math.round(mphExact);
-      if (elSpeed && mph !== hud.shownMph) { hud.shownMph = mph; elSpeed.textContent = String(mph); }
+      // Lamp: the paintball marker out on foot: the gauge shows its hopper instead ('14 / ∞', 'Reloading')
+      const ammo = paintball.gauge();
+      if (Boolean(ammo) !== Boolean(hud.ammo)) {
+        hud.shownMph = hud.shownFill = -1;
+        const unit = elSpeed?.parentElement?.querySelector('.gauge-unit');
+        if (unit) unit.textContent = ammo ? '' : 'mph';
+        elSpeed?.classList.toggle('ammo', !!ammo);
+      }
+      hud.ammo = ammo;
+      if (ammo) {
+        if (elSpeed && ammo.text !== hud.shownAmmo) { hud.shownAmmo = ammo.text; elSpeed.textContent = ammo.text; }
+        const fill = Math.round(ammo.fill * 200) / 200;
+        if (elSpeedMeter && fill !== hud.shownFill) { hud.shownFill = fill; elSpeedMeter.style.transform = `scaleX(${fill})`; }
+      } else if (elSpeed && mph !== hud.shownMph) { hud.shownMph = mph; hud.shownAmmo = null; elSpeed.textContent = String(mph); }
       // (written only when it moves by a pixel's worth: each new value is a style to work out again)
-      if (elSpeedMeter && dialScale.max) {
+      if (elSpeedMeter && dialScale.max && !ammo) {
         const fill = Math.round(Math.min(1, mphExact / dialScale.max) * 200) / 200;
         if (fill !== hud.shownFill) { hud.shownFill = fill; elSpeedMeter.style.transform = `scaleX(${fill})`; }
       }
